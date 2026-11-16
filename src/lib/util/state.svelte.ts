@@ -1,7 +1,7 @@
-import { defaultState } from '$/constants';
-import type { ErrorHash, MarkerData, State, ValidatedState } from '$/types';
+import { defaultState } from '#lib/constants.js';
+import type { ErrorHash, MarkerData, State, ValidatedState } from '#lib/types.js';
 import { resolve } from '$app/paths';
-import { debounce, get as lodashGet } from 'lodash-es';
+import { debounce } from 'lodash-es';
 import type { MermaidConfig } from 'mermaid';
 import { untrack } from 'svelte';
 import { env } from './env';
@@ -12,24 +12,16 @@ import {
 } from './errorHandling';
 import { darkVariantOf, getDefaultTheme, isManagedTheme, parse } from './mermaid';
 import { readJSON, writeJSON } from './persist.svelte';
-import { findUnsafeConfigPaths, stripConfigPaths } from './sanitize';
-import { deserializeState, pakoSerde, serializeState } from './serde';
+import { pakoSerde, serializeState } from './serde';
 import { errorDebug, formatJSON, getUTMSource, MCBaseURL } from './util';
 
 export { defaultState };
 
-const urlParseFailedState = `flowchart TD
-    A[Loading URL failed. We can try to figure out why.] -->|Decode JSON| B(Please check the console to see the JSON and error details.)
-    B --> C{Is the JSON correct?}
-    C -->|Yes| D(Please Click here to Raise an issue in github.<br/>Including the broken link in the issue <br/> will speed up the fix.)
-    C -->|No| E{Did someone <br/>send you this link?}
-    E -->|Yes| F[Ask them to send <br/>you the complete link]
-    E -->|No| G{Did you copy <br/> the complete URL?}
-    G --> |Yes| D
-    G --> |"No :("| H(Try using the Timeline tab in History <br/>from same browser you used to create the diagram.)
-    click D href "https://github.com/mermaid-js/mermaid-live-editor/issues/new?assignees=&labels=bug&template=bug_report.md&title=Broken%20link" "Raise issue"`;
-
 const CODE_STORE_KEY = 'codeStore';
+const viewPath = resolve('view').replace(/\/$/, '');
+
+const shouldPersistInputState = (): boolean =>
+  window.location.pathname.replace(/\/$/, '') !== viewPath;
 
 // The single mutable input state; only update() below may write to it.
 // The fallback is cloned so mutations never write through to defaultState.
@@ -55,6 +47,7 @@ let validatedCurrent = $state.raw<ValidatedState>(
 );
 
 let lastDiagramType = '';
+let processingVersion = 0;
 
 const processState = async (state: State) => {
   const processed = validatedStateOf(state, '');
@@ -63,11 +56,6 @@ const processState = async (state: State) => {
     processed.serialized = serializeState(state);
     const { diagramType } = await parse(state.code);
     processed.diagramType = diagramType;
-    if (lastDiagramType === 'zenuml' && diagramType !== lastDiagramType) {
-      // Temp Hack to refresh page after displaying ZenUML.
-      setTimeout(() => window.location.reload(), 500);
-    }
-    lastDiagramType = diagramType;
     JSON.parse(state.mermaid);
   } catch (error) {
     processed.error = error as Error;
@@ -115,28 +103,81 @@ const processState = async (state: State) => {
 // Replaces the old URL-hash store subscription; assigned by initURLSubscription.
 let updateHash: ((serialized: string) => void) | undefined;
 
-// Persist the current input state and asynchronously re-validate it,
-// publishing the result to `validatedState` (and the URL hash, once
-// initURLSubscription has run). Only called from update(), which suppresses
-// dependency tracking.
-const persistAndProcess = (): void => {
+// Snapshot the input state and asynchronously re-validate it, publishing the
+// result to `validatedState` (and the URL hash, once initURLSubscription has
+// run). update() bumps processingVersion on every mutation, so a result whose
+// input changed while the parse was running is dropped: publishing it would
+// make the editors overwrite newer keystrokes, and the update that changed the
+// input has already queued its own validation.
+const validate = (): void => {
   const snapshot = $state.snapshot(input) as State;
-  writeJSON(CODE_STORE_KEY, snapshot);
+  const version = processingVersion;
+  const start = Date.now();
   void processState(snapshot).then((processed) => {
+    lastParseMs = Date.now() - start;
+    if (version !== processingVersion) {
+      return;
+    }
+    if (processed.diagramType) {
+      if (lastDiagramType === 'zenuml' && processed.diagramType !== lastDiagramType) {
+        // Temp Hack to refresh page after displaying ZenUML.
+        setTimeout(() => window.location.reload(), 500);
+      }
+      lastDiagramType = processed.diagramType;
+    }
     validatedCurrent = processed;
     updateHash?.(processed.serialized);
     syncManagedTheme(processed.diagramType);
   });
 };
 
+// Validation drives the parse, the render and the error markers. Small
+// diagrams finish a whole cycle well within a frame, so keystrokes validate
+// at once and the preview keeps up with typing. Once a cycle takes longer
+// than SLOW_CYCLE_MS, keystrokes wait for a pause instead of paying for a
+// parse and a render each; the next fast cycle switches back.
+const SLOW_CYCLE_MS = 100;
+const VALIDATION_DEBOUNCE_MS = 300;
+let lastParseMs = 0;
+let lastRenderMs = 0;
+const isSlowCycle = (): boolean => lastParseMs + lastRenderMs > SLOW_CYCLE_MS;
+
+// Reported by the view after each render so the cycle covers parse + render.
+export const reportRenderTime = (ms: number): void => {
+  lastRenderMs = ms;
+};
+
+const validateDebounced = debounce(validate, VALIDATION_DEBOUNCE_MS);
+
+export interface UpdateOptions {
+  /**
+   * Apply and persist the change at once, and let validation wait for a
+   * pause in typing while the last validate-and-render cycle was slow.
+   * Meant for keystroke-driven updates from the editors; everything else
+   * validates immediately.
+   */
+  debounce?: boolean;
+}
+
 // The single mutation gateway: every update function funnels its writes
 // through here. The mutator runs untracked so effects that call an update
 // function never subscribe to the input state it reads, and the trailing
-// persist + re-validate cannot be forgotten by a new update function.
-const update = (mutate: (state: State) => void): void => {
+// persist + re-validate cannot be forgotten by a new update function. An
+// immediate update snapshots the whole input state, which makes any pending
+// debounced validation redundant, so it is cancelled.
+const update = (mutate: (state: State) => void, options: UpdateOptions = {}): void => {
   untrack(() => {
     mutate(input);
-    persistAndProcess();
+    processingVersion++;
+    if (shouldPersistInputState()) {
+      writeJSON(CODE_STORE_KEY, $state.snapshot(input));
+    }
+    if (options.debounce && isSlowCycle()) {
+      validateDebounced();
+    } else {
+      validateDebounced.cancel();
+      validate();
+    }
   });
 };
 
@@ -182,10 +223,10 @@ const urlsCurrent = $derived.by(() => {
         home: `${MCBaseURL}/?${params}`
       };
     },
-    new: `${resolve('/edit', {})}#${serializeState(defaultState)}`,
+    new: `${resolve('edit')}#${serializeState(defaultState)}`,
     png,
     svg: rendererUrl ? `${rendererUrl}/svg/${serialized}` : '',
-    view: `${resolve('/view', {})}#${serialized}`
+    view: `${resolve('view')}#${serialized}`
   };
 });
 
@@ -193,55 +234,6 @@ export const urls = {
   get current() {
     return urlsCurrent;
   }
-};
-
-/**
- * Asks the user for confirmation if the config contains settings that might
- * pose security risks, such as a relaxed `securityLevel`.
- *
- * @param config - The Mermaid configuration to sanitize.
- * @returns The sanitized Mermaid configuration as a JSON string.
- */
-export const sanitizeConfig = (config: string | MermaidConfig) => {
-  const mermaidConfig: MermaidConfig =
-    typeof config === 'string' ? (JSON.parse(config) as MermaidConfig) : config;
-
-  const unsafePaths = findUnsafeConfigPaths(mermaidConfig);
-
-  if (
-    unsafePaths.length > 0 &&
-    confirm(
-      `Removing ${unsafePaths
-        .map((unsafePath) => {
-          return `${JSON.stringify(unsafePath.join('.'))}: ${JSON.stringify(lodashGet(mermaidConfig, unsafePath))}`;
-        })
-        .join(
-          ',\n'
-        )} from the config for safety.\nClick Cancel if you trust the source of this Diagram.`
-    )
-  ) {
-    stripConfigPaths(mermaidConfig, unsafePaths);
-  }
-  return formatJSON(mermaidConfig);
-};
-
-export const loadState = (data: string): void => {
-  console.log(`Loading '${data}'`);
-  update((state) => {
-    let next: State;
-    try {
-      next = deserializeState(data);
-      next.mermaid = sanitizeConfig(next.mermaid || defaultState.mermaid);
-    } catch (error) {
-      next = $state.snapshot(state) as State;
-      if (data) {
-        console.error('Init error', error);
-        next.code = urlParseFailedState;
-        next.mermaid = defaultState.mermaid;
-      }
-    }
-    applyPartial(state, next);
-  });
 };
 
 let renderCount = 0;
@@ -258,8 +250,9 @@ export const updateCode = (
   code: string,
   {
     updateDiagram = false,
-    resetPanZoom = false
-  }: { updateDiagram?: boolean; resetPanZoom?: boolean } = {}
+    resetPanZoom = false,
+    ...options
+  }: { updateDiagram?: boolean; resetPanZoom?: boolean } & UpdateOptions = {}
 ): void => {
   errorDebug();
 
@@ -270,11 +263,11 @@ export const updateCode = (
     }
     state.code = code;
     state.updateDiagram = updateDiagram;
-  });
+  }, options);
 };
 
-export const updateConfig = (config: string): void => {
-  updateCodeStore({ mermaid: config });
+export const updateConfig = (config: string, options?: UpdateOptions): void => {
+  update((state) => applyPartial(state, { mermaid: config }), options);
 };
 
 let siteDark = false;
